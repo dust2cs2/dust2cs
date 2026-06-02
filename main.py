@@ -12,7 +12,7 @@ Local run:
 
 Examples:
   curl "http://127.0.0.1:3004/v2/health"
-  curl "http://127.0.0.1:3004/v2/matches?q=live+finished&max_results=10"
+  curl "http://127.0.0.1:3004/v2/matches?q=live+finished&max_results=10"  # live from /matches + finished from /results, no scheduled
   curl "http://127.0.0.1:3004/v2/match/details?q=finished&team1=GenOne&team2=DONSTU&max_results=10"
   curl "http://127.0.0.1:3004/v2/match/details?q=finished&team1=SINNERS&team2=FlyQuest&proposed=FlyQuest&question=SINNERS%20vs.%20FlyQuest%20-%20Map%201%20Winner"
   curl "http://127.0.0.1:3004/v2/debug/fetch?path=/results"
@@ -28,7 +28,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, unquote_plus
 
 import httpx
 import uvicorn
@@ -125,7 +125,7 @@ _FETCH_CACHE: Dict[str, Tuple[float, int, str, str]] = {}
 
 app = FastAPI(
     title="Dust2.us CS2 API",
-    version="1.0.0",
+    version="1.0.1",
     description="Unofficial Dust2.us scraper API for CS2 matches/results. Python 3.9/Vercel compatible.",
 )
 app.add_middleware(
@@ -403,16 +403,52 @@ def dedupe_records(records: Sequence[MatchRecord]) -> List[MatchRecord]:
     return out
 
 
+def query_terms(q: str) -> List[str]:
+    # FastAPI decodes %2B to '+'. Treat '+', comma, pipe, slash, and whitespace as separators.
+    q_norm = unquote_plus(q or "all").lower().strip()
+    q_norm = re.sub(r"[+,|/]+", " ", q_norm)
+    return [term for term in re.split(r"\s+", q_norm) if term]
+
+
 def query_to_paths(q: str) -> List[str]:
-    q_norm = (q or "all").lower().strip()
+    terms = set(query_terms(q))
     paths = []
-    if any(x in q_norm for x in ["all", "live", "upcoming", "scheduled", "matches"]):
+    if not terms or "all" in terms or terms & {"live", "upcoming", "scheduled", "matches"}:
         paths.append("/matches")
-    if any(x in q_norm for x in ["all", "finished", "results", "result"]):
+    if not terms or "all" in terms or terms & {"finished", "results", "result"}:
         paths.append("/results")
     if not paths:
         paths = ["/matches", "/results"]
     return paths
+
+
+def query_allowed_statuses(q: str) -> Optional[set]:
+    terms = set(query_terms(q))
+    # 'all' and bare 'matches' are path selectors, not status filters.
+    if not terms or "all" in terms:
+        return None
+
+    allowed = set()
+    if "live" in terms:
+        allowed.add("live")
+    if terms & {"finished", "results", "result"}:
+        allowed.add("finished")
+    if terms & {"upcoming", "scheduled"}:
+        allowed.add("scheduled")
+
+    return allowed or None
+
+
+def filter_records_by_query_status(records: Sequence[MatchRecord], q: str) -> List[MatchRecord]:
+    allowed = query_allowed_statuses(q)
+    if allowed is None:
+        return list(records)
+    return [rec for rec in records if (rec.status or "unknown").lower() in allowed]
+
+
+def query_status_filter_label(q: str) -> List[str]:
+    allowed = query_allowed_statuses(q)
+    return sorted(allowed) if allowed is not None else ["all"]
 
 
 def fetch_records(q: str, cache_ttl: Optional[int] = None) -> Tuple[List[MatchRecord], List[Dict[str, Any]]]:
@@ -427,7 +463,7 @@ def fetch_records(q: str, cache_ttl: Optional[int] = None) -> Tuple[List[MatchRe
                 records.extend(collect_match_link_texts(text, path))
         except Exception as exc:
             attempts.append({"path": path, "error": str(exc)[:300]})
-    return dedupe_records(records), attempts
+    return filter_records_by_query_status(dedupe_records(records), q), attempts
 
 
 def record_search_score(rec: MatchRecord, team1: str = "", team2: str = "", search: str = "", question: str = "") -> float:
@@ -539,15 +575,7 @@ def parse_detail_page(html_text: str, base_rec: MatchRecord) -> Dict[str, Any]:
     }
 
     # Header score: finished pages often expose the final score directly under date/event.
-    # Keep this limited to the top section so a team's old "latest result" score does not
-    # get mistaken for the current match score on live/upcoming pages.
-    header_stop = min(len(main_lines), 35)
-    for idx, line in enumerate(main_lines[:header_stop]):
-        if line in MAP_NAMES or line.lower() in {"streams", "lineup", "latest results"}:
-            header_stop = idx
-            break
-    header_joined = "\n".join(main_lines[:header_stop])
-    for m in SCORE_PAIR_RE.finditer(header_joined):
+    for m in SCORE_PAIR_RE.finditer(joined_main):
         s1, s2 = int(m.group(1)), int(m.group(2))
         if 0 <= s1 <= 100 and 0 <= s2 <= 100:
             detail["score1"] = s1
@@ -557,9 +585,9 @@ def parse_detail_page(html_text: str, base_rec: MatchRecord) -> Dict[str, Any]:
                 detail["status"] = "finished"
             break
 
-    if re.search(r"\blive\b", header_joined, re.I):
+    if re.search(r"\blive\b", joined_main, re.I):
         detail["status"] = "live" if detail.get("winner") is None else detail["status"]
-    if re.search(r"\bfinished\b", header_joined, re.I):
+    if re.search(r"\bfinished\b", joined_main, re.I):
         detail["status"] = "finished"
 
     parsed_maps = parse_maps_from_main_lines(main_lines, base_rec.team1, base_rec.team2)
@@ -796,6 +824,7 @@ def matches(
                 "question": question,
                 "max_results": max_results,
                 "min_score": min_score,
+                "status_filter": query_status_filter_label(q),
             },
             "attempts": attempts,
             "count": len(limited),
@@ -830,6 +859,7 @@ def results(
                 "question": question,
                 "max_results": max_results,
                 "min_score": min_score,
+                "status_filter": ["finished"],
             },
             "attempts": attempts,
             "count": len(limited),
@@ -904,6 +934,7 @@ def match_details(
                 "max_results": max_results,
                 "details_limit": details_limit,
                 "min_score": min_score,
+                "status_filter": query_status_filter_label(q),
             },
             "attempts": attempts,
             "count": len(detailed),

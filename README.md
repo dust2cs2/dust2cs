@@ -22,8 +22,10 @@ curl "http://127.0.0.1:3004/v2/health"
 ```
 
 ```bash
-curl "http://127.0.0.1:3004/v2/matches?q=live+finished&max_results=10"
+curl "http://127.0.0.1:3004/v2/matches?q=live%2Bfinished&max_results=10"
 ```
+
+`q=live+finished` means: live rows from `/matches` plus finished rows from `/results`. Scheduled/upcoming rows from `/matches` are filtered out.
 
 ```bash
 curl "http://127.0.0.1:3004/v2/results?max_results=10"
@@ -46,7 +48,7 @@ curl "http://127.0.0.1:3004/v2/match/details?q=finished&team1=SINNERS&team2=FlyQ
 Recommended bot query:
 
 ```text
-/v2/match/details?q=live+finished&team1=<team A>&team2=<team B>&max_results=10&details_limit=5&proposed=<side>&question=<market question>
+/v2/match/details?q=live%2Bfinished&team1=<team A>&team2=<team B>&max_results=10&details_limit=5&proposed=<side>&question=<market question>
 ```
 
 For lower API usage, keep `max_results=10` and `details_limit=3` to `5`.
@@ -63,3 +65,11 @@ For lower API usage, keep `max_results=10` and `details_limit=3` to `5`.
 ## Notes
 
 This is a lightweight HTML wrapper, not an official Dust2.us API. Keep request volume low and cache results.
+
+Status query behavior:
+
+- `q=live` returns only live records from `/matches`.
+- `q=finished` or `q=results` returns only finished records from `/results`.
+- `q=live+finished` returns only live + finished records and excludes scheduled/upcoming records.
+- `q=upcoming` or `q=scheduled` returns scheduled records from `/matches`.
+- `q=all` returns everything from `/matches` and `/results`.
